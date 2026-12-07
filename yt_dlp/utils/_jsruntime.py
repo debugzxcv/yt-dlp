@@ -4,10 +4,12 @@ import abc
 import dataclasses
 import functools
 import os.path
+import subprocess
 import sys
 import sysconfig
+import tempfile
 
-from ._utils import _get_exe_version_output, detect_exe_version, version_tuple
+from ._utils import Popen, _get_exe_version_output, detect_exe_version, version_tuple
 
 
 _FALLBACK_PATHEXT = ('.COM', '.EXE', '.BAT', '.CMD')
@@ -39,7 +41,7 @@ def _find_exe(basename: str) -> str:
     if pathext is None:
         exts = _FALLBACK_PATHEXT
     else:
-        exts = tuple(ext for ext in pathext.split(os.pathsep) if ext)
+        exts = tuple(ext for ext in pathext.split(os.path.pathsep) if ext)
 
     visited = set()
     for path in map(os.path.realpath, paths):
@@ -84,6 +86,65 @@ class JsRuntime(abc.ABC):
     @abc.abstractmethod
     def _info(self) -> JsRuntimeInfo | None:
         raise NotImplementedError
+
+
+def run_code(code: str, js_runtimes: dict, *, timeout: float | None = None) -> str:
+    """Execute JavaScript with the first enabled, supported JS runtime.
+
+    The code's stdout is returned verbatim; use ``console.log`` to emit a result.
+    Only enable runtimes you trust. This helper is not a security boundary and
+    JavaScript should not be treated as safe merely because it came from a page.
+    """
+    if not isinstance(code, str):
+        raise TypeError('JavaScript code must be a string')
+
+    runtimes = {
+        name: runtime for name, runtime in (js_runtimes or {}).items()
+        if name in ('deno', 'node', 'quickjs', 'bun') and runtime
+        and runtime.info and runtime.info.supported
+    }
+    runtime_name = next((name for name in ('deno', 'node', 'quickjs', 'bun') if name in runtimes), None)
+    if runtime_name is None:
+        raise RuntimeError('No supported JavaScript runtime is enabled and available')
+
+    info = runtimes[runtime_name].info
+    if runtime_name == 'deno':
+        # Execute with no filesystem, network, environment, FFI, or system access.
+        cmd = [info.path, 'run', '--ext=js', '--no-prompt', '--no-remote', '--no-lock', '--no-config',
+               '--no-npm', '--no-read', '--no-write', '--no-env', '--no-net', '--no-ffi', '--no-sys', '-']
+        stdin = code
+    elif runtime_name == 'node':
+        # Node's permission model is deny-by-default; stdin is the sole source.
+        permission_args = (['--permission'] if info.version_tuple >= (23, 5, 0)
+                           else ['--experimental-permission', '--no-warnings=ExperimentalWarning'])
+        cmd = [info.path, *permission_args, '-']
+        stdin = code
+    elif runtime_name == 'quickjs':
+        # QuickJS does not read scripts from stdin.
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.js', delete=False, encoding='utf-8') as script:
+            script.write(code)
+            script_path = script.name
+        try:
+            stdout, stderr, returncode = Popen.run(
+                [info.path, '--script', script_path], text=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(script_path)
+        if returncode or stderr:
+            raise RuntimeError(f'Error running QuickJS (returncode: {returncode}){": " + stderr.strip() if stderr else ""}')
+        return stdout
+    elif runtime_name == 'bun':
+        cmd = [info.path, '--bun', 'run', '--no-addons', '--no-install', '-']
+        stdin = code
+
+    stdout, stderr, returncode = Popen.run(
+        cmd, text=True, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if returncode or stderr:
+        raise RuntimeError(
+            f'Error running {runtime_name} (returncode: {returncode})'
+            f'{": " + stderr.strip() if stderr else ""}')
+    return stdout
 
 
 class DenoJsRuntime(JsRuntime):
